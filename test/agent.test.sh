@@ -91,7 +91,8 @@ s="$MAC_CI_HOME/status.json"
   && ok "budget goes to the higher priority repo; the rest waits" || { bad "budget split: $(jq -c '.pools' "$s")"; }
 grep -q 'variables/MAC_HEARTBEAT -f name=MAC_HEARTBEAT -f value=[1-9]' "$CALLS" && ok "heartbeat written" || bad "heartbeat written"
 sleep 2
-[[ $(ls "$MAC_CI_HOME/runners" | grep -c "^acme-app-arm64\.") == 3 ]] && ok "three runners started" || bad "three runners started"
+runners=("$MAC_CI_HOME/runners/acme-app-arm64."*)
+[[ ${#runners[@]} == 3 ]] && ok "three runners started" || bad "three runners started"
 grep -q -- '--cpus 4 --memory 8192m' "$CALLS" && grep -q 'mac-ci.repo=acme/app' "$CALLS" && grep -q 'labels\[\]=app-local' "$CALLS" \
   && ok "runner container has limits, labels and JIT registration" || bad "runner container args: $(grep 'docker.* run' "$CALLS" | head -1)"
 grep -q "acme-site-x64: 2 job(s) wait for budget" "$tmp/tick.out" && ok "logs waiting jobs" || bad "logs waiting jobs"

@@ -1,0 +1,2 @@
+# jq programs are single-quoted on purpose; "A && ok || bad" is the test idiom.
+disable=SC2016,SC2015

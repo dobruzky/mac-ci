@@ -77,7 +77,8 @@ rotate() { # file: keep at most ~1 MB, one older generation
 # failure: the last good tag if Docker still has it, else the fallback image.
 # Prints "tag<TAB>fallback|built".
 resolve_image() {
-  local key=$1 pool dir cmd tag cache="$state_dir/pools/$key.image" fallback args=()
+  local key=$1
+  local pool dir cmd tag cache="$state_dir/pools/$key.image" fallback args=()
   pool=$(pool_json "$key")
   dir="$state_dir/images/$(slug "$(jq -r '.repoConfig.repo' <<< "$pool")")"
   cmd=$(jq -r '.image.command // empty' <<< "$pool")
