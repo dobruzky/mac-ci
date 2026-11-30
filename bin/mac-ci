@@ -1,0 +1,453 @@
+#!/bin/bash
+# mac-ci: run the self-hosted GitHub Actions jobs of several repositories on
+# one Mac, each job in a fresh, disposable Docker container (OrbStack by
+# default), within one CPU and memory budget shared by all repositories.
+#
+#   mac-ci install CONFIG.json   copy config + image recipes, build images, load the launchd agent
+#   mac-ci status                agent state, budget and pools, recent log
+#   mac-ci pause OWNER/REPO      stop starting runners for a repository (its CI goes elsewhere)
+#   mac-ci resume OWNER/REPO
+#   mac-ci uninstall             unload the agent; logs and state stay
+#   mac-ci check CONFIG.json     validate a config file
+#
+# The agent runs "tick" every few seconds while the Mac is awake. A tick:
+# - asks GitHub for the queued and running jobs of every configured repository
+#   and counts, per pool, the jobs whose labels the pool's runners carry;
+# - starts disposable runners (one container per job, registered with a
+#   one-job JIT config) by repository priority, until the demand is met or
+#   the budget is used up; jobs that do not fit wait in GitHub's queue;
+# - optionally writes a repository variable with the current time (a
+#   heartbeat), so workflows can send jobs to this Mac only while it is up;
+# - writes status.json, which the menu bar app reads.
+#
+# The agent only runs its own copies of this script, the config and the image
+# recipes (taken at install), never whatever branch is checked out.
+#
+# Works with macOS's /bin/bash 3.2: no associative arrays, no mapfile.
+set -euo pipefail
+
+label=${MAC_CI_LABEL:-io.github.mac-ci.agent}
+state_dir=${MAC_CI_HOME:-"$HOME/Library/Application Support/mac-ci"}
+log_dir=${MAC_CI_LOGS:-"$HOME/Library/Logs/mac-ci"}
+plist="$HOME/Library/LaunchAgents/$label.plist"
+config="$state_dir/config.json"
+log_max_bytes=1000000
+
+log() { printf '%s %s\n' "$(date -u +%FT%TZ)" "$*"; }
+die() { log "$*" >&2; exit 1; }
+cfg() { jq -r "$@" "$config"; }
+
+docker_context() { cfg '.dockerContext // "orbstack"'; }
+dk() { docker --context "$(docker_context)" "$@"; }
+
+# "owner/name" -> "owner-name": safe in file names, container names and pgrep.
+slug() { printf '%s' "$1" | tr -c 'A-Za-z0-9\n' '-'; }
+
+# One line per pool, tab-separated, in config order:
+# key repo pool priority order milliCPUs memoryMB max spare platform
+pools_tsv() {
+  cfg '[.repos[] | . as $r | ($r.pools // [])[] | {r: $r, p: .}] | to_entries[]
+       | .key as $i | .value.r as $r | .value.p as $p
+       | [ (($r.repo + "-" + $p.name) | gsub("[^A-Za-z0-9]+"; "-")),
+           $r.repo, $p.name, ($r.priority // 10), $i,
+           (($p.cpus // 2) * 1000 | floor), (($p.memoryGb // 4) * 1024 | floor),
+           ($p.max // 1), ($p.spare // 0), ($p.platform // "linux/arm64") ] | @tsv'
+}
+
+pool_json() { # key -> the pool object, with its repo's fields as .repoConfig
+  cfg --arg k "$1" '[.repos[] | . as $r | ($r.pools // [])[]
+      | select((($r.repo + "-" + .name) | gsub("[^A-Za-z0-9]+"; "-")) == $k)
+      | . + {repoConfig: ($r | del(.pools))}][0] // empty'
+}
+
+repos() { cfg '.repos[].repo'; }
+is_paused() { [[ -f "$state_dir/paused/$(slug "$1")" ]]; }
+
+rotate() { # file: keep at most ~1 MB, one older generation
+  local file=$1 size
+  [[ -f "$file" ]] || return 0
+  size=$(wc -c < "$file" | tr -d ' ')
+  if ((size > log_max_bytes)); then mv -f "$file" "$file.1"; fi
+}
+
+# --- images ---------------------------------------------------------------
+
+# Print the image tag for a pool. Runs the pool's image command (from the
+# recipe copied at install), which prints a tag on its last stdout line. On
+# failure: the last good tag if Docker still has it, else the fallback image.
+# Prints "tag<TAB>fallback|built".
+resolve_image() {
+  local key=$1 pool dir cmd tag cache="$state_dir/pools/$key.image" fallback args=()
+  pool=$(pool_json "$key")
+  dir="$state_dir/images/$(slug "$(jq -r '.repoConfig.repo' <<< "$pool")")"
+  cmd=$(jq -r '.image.command // empty' <<< "$pool")
+  fallback=$(jq -r '.image.fallback // empty' <<< "$pool")
+  mkdir -p "$state_dir/pools"
+  if [[ -n "$cmd" ]]; then
+    while IFS= read -r a; do args+=("$a"); done < <(jq -r '.image.args // [] | .[]' <<< "$pool")
+    rotate "$log_dir/image-$key.log"
+    if tag=$(cd "$dir" && bash "./$cmd" ${args[@]+"${args[@]}"} </dev/null 2>>"$log_dir/image-$key.log" | tail -n 1) &&
+       [[ -n "$tag" ]] && dk image inspect "$tag" >/dev/null 2>&1; then
+      echo "$tag" > "$cache"
+      rm -f "$state_dir/pools/$key.failed"
+      printf '%s\tbuilt\n' "$tag"
+      return 0
+    fi
+    if [[ -f "$cache" ]] && tag=$(cat "$cache") && dk image inspect "$tag" >/dev/null 2>&1; then
+      printf '%s\tbuilt\n' "$tag"
+      return 0
+    fi
+  fi
+  if [[ -n "$fallback" ]]; then printf '%s\tfallback\n' "$fallback"; return 0; fi
+  date +%s > "$state_dir/pools/$key.failed"
+  return 1
+}
+
+# Whether a pool has a usable image without building one: the cached tag still
+# exists, or a fallback is configured.
+has_image() {
+  local key=$1 tag
+  if [[ -f "$state_dir/pools/$key.image" ]] && tag=$(cat "$state_dir/pools/$key.image") &&
+     dk image inspect "$tag" >/dev/null 2>&1; then
+    return 0
+  fi
+  [[ -n "$(pool_json "$key" | jq -r '.image.fallback // empty')" ]]
+}
+
+recently_failed() { # key
+  local stamp="$state_dir/pools/$1.failed"
+  [[ -f "$stamp" ]] && (( $(date +%s) - $(cat "$stamp") < 600 ))
+}
+
+# --- GitHub ---------------------------------------------------------------
+
+set_variable() { # repo name value
+  gh api --method PATCH "repos/$1/actions/variables/$2" -f name="$2" -f value="$3" </dev/null >/dev/null 2>&1 ||
+    gh api --method POST "repos/$1/actions/variables" -f name="$2" -f value="$3" </dev/null >/dev/null
+}
+
+# Heartbeat: the current time, at most once a minute; "0" once when stopped.
+heartbeat() { # repo up(1|0)
+  local repo=$1 up=$2 var stamp now last=""
+  var=$(cfg --arg r "$repo" '.repos[] | select(.repo == $r) | .heartbeatVariable // empty')
+  [[ -n "$var" ]] || return 0
+  stamp="$state_dir/heartbeat/$(slug "$repo")"
+  mkdir -p "$state_dir/heartbeat"
+  [[ -f "$stamp" ]] && last=$(cat "$stamp" 2>/dev/null || true)
+  now=$(date +%s)
+  if [[ "$up" == 1 ]]; then
+    [[ -n "$last" && "$last" != 0 ]] && ((now - last < 60)) && return 0
+    if set_variable "$repo" "$var" "$now"; then echo "$now" > "$stamp"; else log "$repo: could not write $var."; fi
+  else
+    [[ "$last" == 0 ]] && return 0
+    if set_variable "$repo" "$var" 0; then echo 0 > "$stamp"; else log "$repo: could not write $var."; fi
+  fi
+}
+
+# One JSON line per queued or running job of a repository: {"labels": [...]}.
+jobs_json() {
+  local repo=$1 status run
+  for status in queued in_progress; do
+    gh api "repos/$repo/actions/runs?status=$status&per_page=30" --jq '.workflow_runs[].id' </dev/null
+  done | sort -u | while IFS= read -r run; do
+    gh api "repos/$repo/actions/runs/$run/jobs?filter=latest&per_page=100" --jq \
+      '.jobs[] | select(.status == "queued" or .status == "in_progress") | {labels}' </dev/null
+  done
+}
+
+# --- planning -------------------------------------------------------------
+
+# Pure function, stdin -> stdout (tested in test/plan.test.sh). Input:
+#   {budget: {cpu, mem}, pools: [{key, priority, order, cpu, mem, max, spare,
+#    demand, active, paused, ready}]}
+# Output: the same with per pool .start (runners to start now) and .blocked
+# (jobs waiting for budget), and .used (budget in use after starting).
+# Higher priority (lower number) is served first; pools of equal priority
+# get runners in turns. Spare runners come last.
+plan() {
+  jq '
+    def fits($p): (.used.cpu + $p.cpu) <= .budget.cpu and (.used.mem + $p.mem) <= .budget.mem;
+    def round($prio; target):
+      reduce (.pools | to_entries | sort_by(.value.order) | .[] | select(.value.priority == $prio) | .key) as $i (.;
+        .pools[$i] as $p
+        | if $p.ready and ($p.active + $p.start) < ($p | target) and fits($p)
+          then .pools[$i].start += 1 | .used.cpu += $p.cpu | .used.mem += $p.mem | .progress = true
+          else . end);
+    def fill($prio; target): .progress = true | until(.progress | not; .progress = false | round($prio; target));
+    .pools |= map(
+      .want = (if .paused then 0 else ([.demand, .max] | min) end)
+      | .withSpare = (if .paused then 0 else ([.demand + .spare, .max] | min) end)
+      | .start = 0)
+    | .used = {cpu: ([.pools[] | .active * .cpu] | add // 0), mem: ([.pools[] | .active * .mem] | add // 0)}
+    | reduce ([.pools[].priority] | unique | .[]) as $prio (.; fill($prio; .want))
+    | reduce ([.pools[].priority] | unique | .[]) as $prio (.; fill($prio; .withSpare))
+    | .pools |= map(.blocked = ([0, .want - .active - .start] | max))
+    | del(.progress)'
+}
+
+# --- agent ----------------------------------------------------------------
+
+budget_json() {
+  local info ncpu mem
+  info=$(dk info --format '{{.NCPU}} {{.MemTotal}}' 2>/dev/null || echo "0 0")
+  ncpu=${info% *}; mem=${info#* }
+  cfg --argjson ncpu "${ncpu:-0}" --argjson mem "${mem:-0}" '{
+      cpu: ((.budget.cpus // ($ncpu * 1.5)) * 1000 | floor),
+      mem: ((.budget.memoryGb // ($mem / 1073741824)) * 1024 | floor)}'
+}
+
+# Runners of a pool that are starting or running: run-runner writes
+# runners/<key>.<pid> and removes it on exit; a stale file (crash, reboot)
+# whose process is gone is removed here.
+active_runners() { # key
+  local file pid n=0
+  for file in "$state_dir/runners/$1".*; do
+    [[ -e "$file" ]] || continue
+    pid=${file##*.}
+    if kill -0 "$pid" 2>/dev/null; then n=$((n + 1)); else rm -f "$file"; fi
+  done
+  echo "$n"
+}
+
+tick() {
+  mkdir -p "$log_dir" "$state_dir"
+  rotate "$log_dir/agent.log"
+  find "$log_dir" -name 'runner-*.log' -mtime +7 -delete 2>/dev/null || true
+  local docker_up=1 repo key r p prio order cpu mem max spare platform demand jobs labels
+  local pools_in="[]" up ready
+  dk info >/dev/null 2>&1 || docker_up=0
+
+  while IFS= read -r repo; do
+    up=$docker_up
+    is_paused "$repo" && up=0
+    jobs=""
+    if [[ "$up" == 1 ]]; then
+      jobs=$(jobs_json "$repo" 2>>"$log_dir/agent.log") || { log "$repo: could not read jobs from GitHub."; jobs=""; }
+    fi
+    while IFS=$'\t' read -r key r p prio order cpu mem max spare platform; do
+      [[ "$r" == "$repo" ]] || continue
+      labels=$(pool_json "$key" | jq -c '[.labels[] | ascii_downcase]')
+      demand=$(printf '%s\n' "$jobs" | jq -s --argjson pl "$labels" \
+        '[.[] | select(.labels | map(ascii_downcase) | all(. as $l | $pl | index($l)))] | length')
+      ready=false
+      if [[ "$up" == 1 ]] && has_image "$key"; then ready=true; fi
+      # No image yet: build one, but after a failed build wait 10 minutes before the next try.
+      if [[ "$up" == 1 && "$ready" == false ]] && ! recently_failed "$key" &&
+         resolve_image "$key" >/dev/null; then ready=true; fi
+      pools_in=$(jq -c --arg key "$key" --arg repo "$r" --arg pool "$p" --argjson prio "$prio" \
+        --argjson order "$order" --argjson cpu "$cpu" --argjson mem "$mem" --argjson max "$max" \
+        --argjson spare "$spare" --argjson demand "$demand" --argjson active "$(active_runners "$key")" \
+        --argjson paused "$(is_paused "$r" && echo true || echo false)" --argjson ready "$ready" \
+        '. + [{key: $key, repo: $repo, pool: $pool, priority: $prio, order: $order, cpu: $cpu, mem: $mem,
+               max: $max, spare: $spare, demand: $demand, active: $active, paused: $paused, ready: $ready}]' \
+        <<< "$pools_in")
+    done < <(pools_tsv)
+    # Advertise the Mac for a repository only when all its pools can start a runner.
+    if [[ "$up" == 1 ]] && jq -e --arg r "$repo" 'all(.[] | select(.repo == $r); .ready)' <<< "$pools_in" >/dev/null; then
+      heartbeat "$repo" 1
+    else
+      heartbeat "$repo" 0
+    fi
+  done < <(repos)
+
+  local planned
+  planned=$(jq -c --argjson budget "$(budget_json)" '{budget: $budget, pools: .}' <<< "$pools_in" | plan)
+  jq --argjson docker "$([[ $docker_up == 1 ]] && echo true || echo false)" \
+    '. + {time: now | floor, docker: $docker}' <<< "$planned" > "$state_dir/status.json.tmp"
+  mv -f "$state_dir/status.json.tmp" "$state_dir/status.json"
+  [[ "$docker_up" == 1 ]] || { log 'Docker is not running; no runners started, heartbeats stopped.'; return 0; }
+
+  local n image kind i
+  while IFS=$'\t' read -r key n; do
+    IFS=$'\t' read -r image kind < <(resolve_image "$key") || { log "$key: no image; no runner started."; continue; }
+    log "$key: starting $n runner(s) with $image ($kind)"
+    for ((i = 0; i < n; i++)); do
+      MAC_CI_IMAGE=$image MAC_CI_IMAGE_KIND=$kind nohup /bin/bash "$state_dir/bin/mac-ci" run-runner "$key" \
+        </dev/null > "$log_dir/runner-$(date +%Y%m%d-%H%M%S)-$key-$i.log" 2>&1 &
+    done
+  done < <(jq -r '.pools[] | select(.start > 0) | [.key, .start] | @tsv' <<< "$planned")
+  jq -r '.pools[] | select(.blocked > 0) | "\(.key): \(.blocked) job(s) wait for budget"' <<< "$planned" |
+    while IFS= read -r line; do log "$line"; done
+}
+
+# One disposable runner for one job: a fresh container, registered with a
+# one-job (JIT) config passed on stdin; no host folders, no Docker socket.
+run_runner() {
+  set +x
+  # api, runner_id and runner_file stay global: the EXIT trap runs after this function returns.
+  local key=$1 pool repo name image kind platform cpus memory registration runner_config
+  local labels=() extra=()
+  pool=$(pool_json "$key")
+  [[ -n "$pool" ]] || die "unknown pool $key"
+  repo=$(jq -r '.repoConfig.repo' <<< "$pool")
+  platform=$(jq -r '.platform // "linux/arm64"' <<< "$pool")
+  cpus=$(jq -r '.cpus // 2' <<< "$pool")
+  memory=$(jq -r '((.memoryGb // 4) * 1024 | floor | tostring) + "m"' <<< "$pool")
+  runner_file="$state_dir/runners/$key.$$"
+  mkdir -p "$state_dir/runners"
+  : > "$runner_file"
+  trap 'rm -f "$runner_file"' EXIT
+  image=${MAC_CI_IMAGE:-}
+  kind=${MAC_CI_IMAGE_KIND:-built}
+  [[ -n "$image" ]] || IFS=$'\t' read -r image kind < <(resolve_image "$key") || die "$key: no image"
+  while IFS= read -r a; do labels+=(-f "labels[]=$a"); done < <(jq -r '.labels[]' <<< "$pool")
+  while IFS= read -r a; do extra+=("$a"); done < <(jq -r '.dockerArgs // [] | .[]' <<< "$pool")
+  if [[ "$kind" == fallback ]]; then
+    while IFS= read -r a; do extra+=("$a"); done < <(jq -r '.image.fallbackDockerArgs // [] | .[]' <<< "$pool")
+    dk image inspect "$image" >/dev/null 2>&1 || dk pull --platform "$platform" "$image"
+  fi
+  name="mac-ci-$key-$(date +%s)-$$"
+  api="repos/$repo/actions/runners"
+  registration=$(gh api --method POST "$api/generate-jitconfig" -f name="$name" -F runner_group_id=1 \
+    "${labels[@]}" --jq '[.runner.id, .encoded_jit_config] | @tsv')
+  IFS=$'\t' read -r runner_id runner_config <<< "$registration"
+  [[ "$runner_id" =~ ^[1-9][0-9]*$ && -n "$runner_config" ]] || die "$key: runner registration failed"
+  # GitHub removes the runner after its job; also clean up if startup is interrupted.
+  trap 'gh api --method DELETE "$api/$runner_id" >/dev/null 2>&1 || true; rm -f "$runner_file"' EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+  log "Runner $name ($image, $cpus CPU, $memory) is waiting for one job of $repo..."
+  printf '%s\n' "$runner_config" | dk run \
+    --rm --init -i --pull never --platform "$platform" --name "$name" \
+    --label "mac-ci.repo=$repo" --label "mac-ci.pool=$key" \
+    --cap-drop ALL --security-opt no-new-privileges --cpus "$cpus" --memory "$memory" \
+    ${extra[@]+"${extra[@]}"} \
+    -e ACTIONS_RUNNER_PRINT_LOG_TO_STDOUT=0 \
+    --entrypoint bash "$image" -ec 'IFS= read -r config; exec ./run.sh --jitconfig "$config"'
+}
+
+# --- setup ----------------------------------------------------------------
+
+check_config() { # file
+  local file=$1
+  jq -e '
+    (.repos | type == "array" and length > 0)
+    and all(.repos[]; (.repo | type == "string" and test("^[^/ ]+/[^/ ]+$"))
+      and all((.pools // [])[]; (.name | type == "string") and (.labels | type == "array" and length > 0)
+        and ((.image.command // .image.fallback) != null)))
+    and ([.repos[] | . as $r | (.pools // [])[] | ($r.repo + "-" + .name)] | (length == (unique | length)))
+  ' "$file" >/dev/null || die "Invalid config $file: needs repos[].repo \"owner/name\" and per pool a unique name, labels and image.command or image.fallback (see examples/config.example.json)."
+}
+
+# Copy each repository's image recipe into the state folder: from GitHub
+# (imageSource.repo/ref/files) or from a local folder (imageSource.dir,
+# relative to the config file).
+fetch_recipes() { # config_source_dir
+  local src_dir=$1 repo dir ref from file
+  while IFS= read -r repo; do
+    dir="$state_dir/images/$(slug "$repo")"
+    rm -rf "$dir"; mkdir -p "$dir"
+    from=$(cfg --arg r "$repo" '.repos[] | select(.repo == $r) | .imageSource.dir // empty')
+    if [[ -n "$from" ]]; then
+      [[ "$from" == /* ]] || from="$src_dir/$from"
+      while IFS= read -r file; do
+        mkdir -p "$dir/$(dirname "$file")"; cp "$from/$file" "$dir/$file"
+      done < <(cfg --arg r "$repo" '.repos[] | select(.repo == $r) | .imageSource.files // [] | .[]')
+      continue
+    fi
+    ref=$(cfg --arg r "$repo" '.repos[] | select(.repo == $r) | .imageSource.ref // "main"')
+    from=$(cfg --arg r "$repo" '.repos[] | select(.repo == $r) | .imageSource.repo // .repo')
+    while IFS= read -r file; do
+      mkdir -p "$dir/$(dirname "$file")"
+      gh api -H 'Accept: application/vnd.github.raw' "repos/$from/contents/$file?ref=$ref" > "$dir/$file" ||
+        die "Could not download $file from $from@$ref."
+    done < <(cfg --arg r "$repo" '.repos[] | select(.repo == $r) | .imageSource.files // [] | .[]')
+  done < <(repos)
+}
+
+install() {
+  local source=${1:?usage: mac-ci install CONFIG.json} src_dir path_dirs tool key
+  [[ -f "$source" ]] || die "No config at $source."
+  command -v jq >/dev/null || die 'jq is missing (macOS 15 has /usr/bin/jq; otherwise: brew install jq).'
+  check_config "$source"
+  gh auth status --hostname github.com >/dev/null || die 'Sign in to GitHub first: gh auth login'
+  src_dir="$(cd "$(dirname "$source")" && pwd)"
+  mkdir -p "$state_dir/bin" "$log_dir" "$(dirname "$plist")"
+  cp "$source" "$config"
+  dk info >/dev/null 2>&1 || die "Docker context $(docker_context) is not running (open OrbStack)."
+  cp "${BASH_SOURCE[0]}" "$state_dir/bin/mac-ci"
+  chmod +x "$state_dir/bin/mac-ci"
+  fetch_recipes "$src_dir"
+  # Build the images now, so the first jobs do not wait for them.
+  while IFS=$'\t' read -r key _; do
+    log "$key: building the runner image (the first time takes a few minutes)..."
+    resolve_image "$key" >/dev/null || log "$key: no image yet (see $log_dir/image-$key.log); the agent retries."
+  done < <(pools_tsv)
+  # launchd starts with a minimal PATH; keep the directories of the tools used here.
+  path_dirs=/usr/bin:/bin:/usr/sbin:/sbin
+  for tool in gh docker jq; do path_dirs="$(dirname "$(command -v "$tool")"):$path_dirs"; done
+  cat > "$plist" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>$label</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/bin/bash</string>
+    <string>$state_dir/bin/mac-ci</string>
+    <string>tick</string>
+  </array>
+  <key>StartInterval</key><integer>$(cfg '.tickSeconds // 15')</integer>
+  <key>RunAtLoad</key><true/>
+  <key>AbandonProcessGroup</key><true/>
+  <key>EnvironmentVariables</key>
+  <dict><key>PATH</key><string>$path_dirs</string></dict>
+  <key>StandardOutPath</key><string>$log_dir/agent.log</string>
+  <key>StandardErrorPath</key><string>$log_dir/agent.log</string>
+</dict>
+</plist>
+PLIST
+  launchctl bootout "gui/$(id -u)/$label" 2>/dev/null || true
+  launchctl bootstrap "gui/$(id -u)" "$plist"
+  log "Installed $label for $(repos | tr '\n' ' '). Logs: $log_dir"
+}
+
+uninstall() {
+  local repo
+  launchctl bootout "gui/$(id -u)/$label" 2>/dev/null || true
+  rm -f "$plist"
+  if [[ -f "$config" ]]; then
+    while IFS= read -r repo; do heartbeat "$repo" 0 || true; done < <(repos)
+  fi
+  log "Removed $label. Runners already started finish their jobs. Logs remain in $log_dir."
+}
+
+status() {
+  launchctl print "gui/$(id -u)/$label" 2>/dev/null | grep -E 'state|last exit code|runs' || echo 'Agent not loaded.'
+  if [[ -f "$state_dir/status.json" ]]; then
+    jq -r '"Budget: \(.used.cpu / 1000) of \(.budget.cpu / 1000) CPU, \(.used.mem / 1024 | floor) of \(.budget.mem / 1024 | floor) GB",
+           (.pools[] | "  \(.key): \(.active)/\(.max) runners, \(.demand) job(s)"
+             + (if .blocked > 0 then ", \(.blocked) waiting for budget" else "" end)
+             + (if .paused then ", paused" elif .ready | not then ", no image" else "" end))' \
+      "$state_dir/status.json"
+  fi
+  tail -n 20 "$log_dir/agent.log" 2>/dev/null || true
+}
+
+pause() { # repo on|off
+  local repo=${1:?usage: mac-ci pause|resume OWNER/REPO}
+  cfg --arg r "$repo" '.repos[] | select(.repo == $r) | .repo' | grep -q . || die "$repo is not in the config."
+  mkdir -p "$state_dir/paused"
+  if [[ "$2" == on ]]; then
+    touch "$state_dir/paused/$(slug "$repo")"
+    heartbeat "$repo" 0
+    log "$repo paused: no new runners; running jobs finish."
+  else
+    rm -f "$state_dir/paused/$(slug "$repo")"
+    log "$repo resumed."
+  fi
+}
+
+case "${1:-}" in
+  tick) tick ;;
+  run-runner) run_runner "${2:?pool key}" ;;
+  install) install "${2:-}" ;;
+  uninstall) uninstall ;;
+  status) status ;;
+  pause) pause "${2:-}" on ;;
+  resume) pause "${2:-}" off ;;
+  check) check_config "${2:?usage: mac-ci check CONFIG.json}" && echo "OK" ;;
+  plan) plan ;;
+  *) sed -n '2,16p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2 ;;
+esac
