@@ -22,6 +22,7 @@ case "$args" in
   *"actions/runs?status=in_progress"*) exit 0 ;;
   *"/runs/101/jobs"*) repo=$(echo "$args" | sed -E 's#.*repos/([^/]+)/([^/]+)/.*#\1-\2#'); jq -c '.[] | {labels}' "$FAKE/jobs-$repo.json"; exit 0 ;;
   *generate-jitconfig*) printf '42\tCONFIG\n'; exit 0 ;;
+  *"actions/runners/42 --jq .busy"*) echo false; exit 0 ;;
   *"--method PATCH"*|*"--method POST"*|*"--method DELETE"*) exit 0 ;;
 esac
 echo "unexpected gh $args" >&2; exit 1
@@ -114,6 +115,18 @@ pkill -f "mac-ci run-runner" || true; sleep 1
 [[ ! -e "$MAC_CI_HOME/paused/acme-app" ]] && ok "resume" || bad "resume"
 "$MAC_CI_HOME/bin/mac-ci" status > "$tmp/status.out"
 grep -q "Budget: " "$tmp/status.out" && ok "status prints the budget" || bad "status prints the budget"
+
+# Jobs wait for budget while an idle spare runner holds 4 CPUs: it is removed.
+: > "$CALLS"
+"$MAC_CI_HOME/bin/mac-ci" tick > "$tmp/tick5.out" 2>&1
+grep -q 'docker --context orbstack rm -f mac-ci-acme-site-arm64-' "$CALLS" && grep -q "removing idle runner" "$tmp/tick5.out" \
+  && ok "idle spare runner gives way to waiting jobs" || bad "reclaim: $(cat "$tmp/tick5.out")"
+grep -q 'rm -f mac-ci-acme-site-x64-' "$CALLS" && bad "busy-by-demand runners are kept" || ok "busy-by-demand runners are kept"
+
+# Limits changed in the config: running runners still count at their old limits.
+first=("$MAC_CI_HOME/runners/acme-site-x64."*)
+[[ "$(cut -d' ' -f1-2 "${first[0]}")" == "4000 6144" && "$(cut -d' ' -f3 "${first[0]}")" == 42 ]] \
+  && ok "runner file records limits and runner id" || bad "runner file: $(cat "${first[0]}")"
 
 # Docker down: no runners, heartbeat 0.
 pkill -f "mac-ci run-runner" || true

@@ -149,9 +149,9 @@ heartbeat() { # repo up(1|0)
 jobs_json() {
   local repo=$1 status run
   for status in queued in_progress; do
-    gh api "repos/$repo/actions/runs?status=$status&per_page=30" --jq '.workflow_runs[].id' </dev/null
+    gh api --paginate "repos/$repo/actions/runs?status=$status&per_page=100" --jq '.workflow_runs[].id' </dev/null
   done | sort -u | while IFS= read -r run; do
-    gh api "repos/$repo/actions/runs/$run/jobs?filter=latest&per_page=100" --jq \
+    gh api --paginate "repos/$repo/actions/runs/$run/jobs?filter=latest&per_page=100" --jq \
       '.jobs[] | select(.status == "queued" or .status == "in_progress") | {labels}' </dev/null
   done
 }
@@ -161,6 +161,8 @@ jobs_json() {
 # Pure function, stdin -> stdout (tested in test/plan.test.sh). Input:
 #   {budget: {cpu, mem}, pools: [{key, priority, order, cpu, mem, max, spare,
 #    demand, active, paused, ready}]}
+# Optional .used {cpu, mem}: budget held by running runners (default: active
+# runners at their pool's current limits).
 # Output: the same with per pool .start (runners to start now) and .blocked
 # (jobs waiting for budget), and .used (budget in use after starting).
 # Higher priority (lower number) is served first; pools of equal priority
@@ -179,7 +181,7 @@ plan() {
       .want = (if .paused then 0 else ([.demand, .max] | min) end)
       | .withSpare = (if .paused then 0 else ([.demand + .spare, .max] | min) end)
       | .start = 0)
-    | .used = {cpu: ([.pools[] | .active * .cpu] | add // 0), mem: ([.pools[] | .active * .mem] | add // 0)}
+    | .used = (.used // {cpu: ([.pools[] | .active * .cpu] | add // 0), mem: ([.pools[] | .active * .mem] | add // 0)})
     | reduce ([.pools[].priority] | unique | .[]) as $prio (.; fill($prio; .want))
     | reduce ([.pools[].priority] | unique | .[]) as $prio (.; fill($prio; .withSpare))
     | .pools |= map(.blocked = ([0, .want - .active - .start] | max))
@@ -197,17 +199,50 @@ budget_json() {
       mem: ((.budget.memoryGb // ($mem / 1073741824)) * 1024 | floor)}'
 }
 
-# Runners of a pool that are starting or running: run-runner writes
-# runners/<key>.<pid> and removes it on exit; a stale file (crash, reboot)
-# whose process is gone is removed here.
-active_runners() { # key
-  local file pid n=0
-  for file in "$state_dir/runners/$1".*; do
+# Runners that are starting or running: run-runner writes runners/<key>.<pid>
+# with "milliCPUs memoryMB [runnerId containerName]" and removes it on exit; a
+# stale file (crash, reboot) whose process is gone is removed here.
+live_runner_files() { # [key]
+  local file pid
+  for file in "$state_dir/runners/${1:-}"*; do
     [[ -e "$file" ]] || continue
     pid=${file##*.}
-    if kill -0 "$pid" 2>/dev/null; then n=$((n + 1)); else rm -f "$file"; fi
+    if kill -0 "$pid" 2>/dev/null; then echo "$file"; else rm -f "$file"; fi
   done
-  echo "$n"
+}
+
+active_runners() { # key
+  live_runner_files "$1." | wc -l | tr -d ' '
+}
+
+# Budget held by running runners at the limits they were started with, also
+# runners of pools no longer in the config.
+used_json() {
+  local file cpu mem rest tc=0 tm=0
+  while IFS= read -r file; do
+    read -r cpu mem rest < "$file" || true
+    tc=$((tc + ${cpu:-0})); tm=$((tm + ${mem:-0}))
+  done < <(live_runner_files)
+  printf '{"cpu":%s,"mem":%s}' "$tc" "$tm"
+}
+
+# When jobs wait for budget, remove idle runners beyond a pool's demand (spare
+# runners): GitHub says whether a runner is busy. They come back once the
+# budget allows.
+reclaim_idle() { # planned
+  local planned=$1 key repo file cpu mem id name busy
+  jq -e '[.pools[].blocked] | add > 0' <<< "$planned" >/dev/null || return 0
+  while IFS=$'\t' read -r key repo; do
+    while IFS= read -r file; do
+      read -r cpu mem id name < "$file" || true
+      [[ -n "${id:-}" && -n "${name:-}" ]] || continue
+      busy=$(gh api "repos/$repo/actions/runners/$id" --jq .busy </dev/null 2>/dev/null) || continue
+      if [[ "$busy" == false ]]; then
+        log "$key: removing idle runner $name to free budget for waiting jobs"
+        dk rm -f "$name" >/dev/null 2>&1 </dev/null || true
+      fi
+    done < <(live_runner_files "$key.")
+  done < <(jq -r '.pools[] | select(.active > .want) | [.key, .repo] | @tsv' <<< "$planned")
 }
 
 tick() {
@@ -252,11 +287,13 @@ tick() {
   done < <(repos)
 
   local planned
-  planned=$(jq -c --argjson budget "$(budget_json)" '{budget: $budget, pools: .}' <<< "$pools_in" | plan)
+  planned=$(jq -c --argjson budget "$(budget_json)" --argjson used "$(used_json)" \
+    '{budget: $budget, used: $used, pools: .}' <<< "$pools_in" | plan)
   jq --argjson docker "$([[ $docker_up == 1 ]] && echo true || echo false)" \
     '. + {time: now | floor, docker: $docker}' <<< "$planned" > "$state_dir/status.json.tmp"
   mv -f "$state_dir/status.json.tmp" "$state_dir/status.json"
   [[ "$docker_up" == 1 ]] || { log 'Docker is not running; no runners started, heartbeats stopped.'; return 0; }
+  reclaim_idle "$planned"
 
   local n image kind i
   while IFS=$'\t' read -r key n; do
@@ -286,7 +323,7 @@ run_runner() {
   memory=$(jq -r '((.memoryGb // 4) * 1024 | floor | tostring) + "m"' <<< "$pool")
   runner_file="$state_dir/runners/$key.$$"
   mkdir -p "$state_dir/runners"
-  : > "$runner_file"
+  jq -r '"\((.cpus // 2) * 1000 | floor) \((.memoryGb // 4) * 1024 | floor)"' <<< "$pool" > "$runner_file"
   trap 'rm -f "$runner_file"' EXIT
   image=${MAC_CI_IMAGE:-}
   kind=${MAC_CI_IMAGE_KIND:-built}
@@ -307,6 +344,7 @@ run_runner() {
   trap 'gh api --method DELETE "$api/$runner_id" >/dev/null 2>&1 || true; rm -f "$runner_file"' EXIT
   trap 'exit 130' INT
   trap 'exit 143' TERM
+  printf '%s %s %s\n' "$(cut -d' ' -f1-2 "$runner_file")" "$runner_id" "$name" > "$runner_file"
   log "Runner $name ($image, $cpus CPU, $memory) is waiting for one job of $repo..."
   printf '%s\n' "$runner_config" | dk run \
     --rm --init -i --pull never --platform "$platform" --name "$name" \

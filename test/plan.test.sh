@@ -63,4 +63,8 @@ check "reports used budget" \
   "{\"budget\":{\"cpu\":100000,\"mem\":100000},\"pools\":[$(pool a 1 0 4000 1024 3 0 2 1)]}" \
   '.used' '{"cpu":8000,"mem":2048}'
 
+check "budget held by running runners comes from their real limits" \
+  "{\"budget\":{\"cpu\":8000,\"mem\":100000},\"used\":{\"cpu\":8000,\"mem\":8192},\"pools\":[$(pool a 1 0 4000 1024 3 0 2 1)]}" \
+  '[.pools[].start, .pools[].blocked]' '[0,1]'
+
 exit $fail
