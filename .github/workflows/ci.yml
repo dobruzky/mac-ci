@@ -1,0 +1,36 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # GitHub-hosted runners only: a self-hosted runner must never take jobs of a
+  # public repository, where pull requests from forks run arbitrary code.
+  lint:
+    name: ShellCheck
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - run: shellcheck bin/mac-ci menubar/install.sh test/*.sh
+
+  test:
+    name: Tests and menu bar build (macOS)
+    runs-on: macos-15
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      # macOS /bin/bash 3.2, the shell launchd runs the agent with.
+      - run: test/plan.test.sh
+      - run: test/agent.test.sh
+      - name: Build the menu bar app
+        run: xcrun swiftc -O -parse-as-library -target "$(uname -m)-apple-macos13.0" menubar/MacCI.swift -o /tmp/MacCI

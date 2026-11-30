@@ -1,0 +1,64 @@
+{
+  "dockerContext": "orbstack",
+  "tickSeconds": 15,
+  "budget": { "cpus": 12, "memoryGb": 24 },
+  "repos": [
+    {
+      "repo": "owner/web-app",
+      "priority": 1,
+      "heartbeatVariable": "MAC_RUNNER_HEARTBEAT",
+      "imageSource": {
+        "ref": "main",
+        "files": ["ci/build-runner-image.sh", "ci/runner-image/Dockerfile"]
+      },
+      "pools": [
+        {
+          "name": "arm64",
+          "labels": ["self-hosted", "Linux", "ARM64", "web-app-local"],
+          "platform": "linux/arm64",
+          "cpus": 4,
+          "memoryGb": 8,
+          "max": 3,
+          "dockerArgs": ["--shm-size", "1g"],
+          "image": { "command": "ci/build-runner-image.sh" }
+        }
+      ]
+    },
+    {
+      "repo": "owner/data-tool",
+      "priority": 2,
+      "imageSource": {
+        "files": ["scripts/build-runner-image.sh", "scripts/runner-image/Dockerfile"]
+      },
+      "pools": [
+        {
+          "name": "x64",
+          "labels": ["self-hosted", "Linux", "X64", "data-tool-local"],
+          "platform": "linux/amd64",
+          "cpus": 4,
+          "memoryGb": 6,
+          "max": 2,
+          "image": {
+            "command": "scripts/build-runner-image.sh",
+            "args": ["amd64"],
+            "fallback": "ghcr.io/actions/actions-runner:latest",
+            "fallbackDockerArgs": ["--tmpfs", "/opt/hostedtoolcache:rw,exec,uid=1001,gid=1001,mode=0755"]
+          }
+        },
+        {
+          "name": "arm64",
+          "labels": ["self-hosted", "Linux", "ARM64", "data-tool-local"],
+          "cpus": 4,
+          "memoryGb": 6,
+          "max": 2,
+          "spare": 1,
+          "image": { "command": "scripts/build-runner-image.sh", "args": ["arm64"] }
+        }
+      ]
+    }
+  ],
+  "menu": {
+    "watch": ["owner/hosted-only-repo"],
+    "workflowAliases": { "Continuous integration": "CI" }
+  }
+}
