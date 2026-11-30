@@ -17,10 +17,12 @@ menu bar.
 - **Heartbeat (optional).** The agent writes the current time to a repository
   variable, so a workflow can send jobs to the Mac only while it is awake and
   fall back to GitHub-hosted runners otherwise.
-- **Menu bar app "Mac CI".** CPU load, memory, the runner budget, every pool
-  with busy and waiting jobs, every running container with its CPU and
-  memory, and recent pushes of all configured repositories (also ones whose
-  CI runs elsewhere).
+- **Menu bar app "Mac CI".** Real CPU use (not the load average), memory
+  coloured by the kernel's memory pressure and swapping, the runner budget,
+  every pool with its runners that run a job and those waiting for one, every
+  running container with its CPU and memory (and a warning when a job has
+  used almost no CPU for 10 minutes), and recent pushes of all configured
+  repositories (also ones whose CI runs elsewhere).
 
 Nothing in this repository names your projects: repositories, labels,
 limits and image recipes live in a config file you keep elsewhere (for
