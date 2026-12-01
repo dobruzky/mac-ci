@@ -8,8 +8,21 @@
 // "watch" repositories whose CI runs elsewhere.
 //
 // Data: the agent's status.json and config.json (in its state folder), the
-// Docker CLI, the `gh` CLI you are signed in to, and the kernel's load and
-// memory counters. Local data refreshes every 5 seconds, GitHub every 30.
+// Docker CLI, the `gh` CLI you are signed in to, and the kernel's CPU tick,
+// memory, memory pressure and swap counters. Local data refreshes every 5
+// seconds, GitHub every 30.
+//
+// The numbers aim to match what the Mac is really doing:
+// - CPU is the share of CPU time that was not idle since the last refresh
+//   (tick deltas). The load average is shown only as a note: on macOS it also
+//   counts threads waiting on disk and memory, so it can read 20 on a 10-core
+//   Mac whose CPU is mostly idle.
+// - Memory in use is counted the way Activity Monitor does (app memory, wired,
+//   compressed), and the bar's colour is the kernel's own memory pressure
+//   level and active swapping, not a share of RAM: a full RAM of cached files
+//   is fine, a half-full one that swaps is not.
+// - A runner container counts as running a job only while its Runner.Worker
+//   process exists; otherwise it is waiting for one.
 //
 // No @State: with only the Command Line Tools, swiftc has no SwiftUI macro
 // plugin, and @State is a macro in recent SDKs.
@@ -100,15 +113,44 @@ struct Pool: Identifiable, Sendable {
     let memGB: Double
 }
 
+/// What the CPU did since the previous refresh.
+struct CPUUse: Sendable {
+    /// Shares of all CPU time, 0...1.
+    var user = 0.0, system = 0.0
+    var busy: Double { user + system }
+}
+
+/// Memory as Activity Monitor and the kernel see it.
+struct MemoryUse: Sendable {
+    var totalGB = Double(ProcessInfo.processInfo.physicalMemory) / 1_073_741_824
+    /// App memory (anonymous pages, not purgeable), wired, and RAM held by the compressor.
+    var appGB = 0.0, wiredGB = 0.0, compressedGB = 0.0
+    /// The data the compressor holds, before compression.
+    var compressedDataGB = 0.0
+    /// File cache and purgeable memory: the system takes it back when apps need it.
+    var cachedGB = 0.0
+    var swapUsedGB = 0.0
+    /// MB per second swapped out and in since the previous refresh.
+    var swapOutMBs = 0.0, swapInMBs = 0.0
+    /// kern.memorystatus_vm_pressure_level: 1 normal, 2 warning, 4 critical (0: unknown).
+    var pressure = 0
+    var usedGB: Double { appGB + wiredGB + compressedGB }
+    var swapping: Bool { swapOutMBs + swapInMBs >= 1 }
+}
+
 struct Container: Identifiable, Sendable {
     let id: String
     let name: String
     /// owner/repo for runners started by mac-ci, "" for anything else.
     let repo: String
+    /// mac-ci pool key for runners, "" for anything else.
+    let pool: String
     let cpuPercent: Double
     let memory: String
     let image: String
     let runningFor: String
+    /// Runners only: whether a job runs in it (its Runner.Worker process exists).
+    let job: Bool
 }
 
 struct Local: Sendable {
@@ -121,8 +163,8 @@ struct Local: Sendable {
     var containers: [Container] = []
     var cores = ProcessInfo.processInfo.activeProcessorCount
     var load1 = 0.0
-    var memTotalGB = Double(ProcessInfo.processInfo.physicalMemory) / 1_073_741_824
-    var memUsedGB = 0.0
+    var cpu: CPUUse?
+    var memory = MemoryUse()
 
     static func take(_ config: Config) -> Local {
         var s = Local()
@@ -130,7 +172,7 @@ struct Local: Sendable {
         s.agentLoaded = run(["launchctl", "print", "gui/\(getuid())/\(agentLabel)"]).0 == 0
         var loads = [0.0, 0.0, 0.0]
         if getloadavg(&loads, 3) > 0 { s.load1 = loads[0] }
-        s.memUsedGB = usedMemoryGB()
+        (s.cpu, s.memory) = hostSampler.sample()
 
         if let st = readJSON(stateDir.appendingPathComponent("status.json")) {
             if let time = st["time"] as? Double { s.statusAge = Int(Date().timeIntervalSince1970 - time) }
@@ -155,7 +197,8 @@ struct Local: Sendable {
         s.docker = run(docker + ["info", "--format", "{{.ServerVersion}}"]).0 == 0
         if s.docker {
             let ps = run(docker + ["ps", "--format",
-                                   "{{.ID}}\t{{.Names}}\t{{.Label \"mac-ci.repo\"}}\t{{.Image}}\t{{.RunningFor}}"]).1
+                                   "{{.ID}}\t{{.Names}}\t{{.Label \"mac-ci.repo\"}}\t{{.Image}}\t{{.RunningFor}}"
+                                   + "\t{{.Label \"mac-ci.pool\"}}"]).1
             let stats = run(docker + ["stats", "--no-stream", "--format", "{{.ID}}\t{{.CPUPerc}}\t{{.MemUsage}}"]).1
             var usage: [String: (Double, String)] = [:]
             for line in stats.split(separator: "\n") {
@@ -167,10 +210,12 @@ struct Local: Sendable {
             }
             s.containers = ps.split(separator: "\n").compactMap { line in
                 let f = line.split(separator: "\t", omittingEmptySubsequences: false).map(String.init)
-                guard f.count == 5 else { return nil }
+                guard f.count == 6 else { return nil }
                 let u = usage[String(f[0].prefix(12))] ?? (0, "")
-                return Container(id: f[0], name: f[1], repo: f[2], cpuPercent: u.0, memory: u.1,
-                                 image: f[3], runningFor: f[4])
+                // The runner starts Runner.Worker for a job and ends it after; the Listener alone waits.
+                let job = !f[2].isEmpty && run(docker + ["top", f[0], "-o", "comm"]).1.contains("Runner.Worker")
+                return Container(id: f[0], name: f[1], repo: f[2], pool: f[5], cpuPercent: u.0, memory: u.1,
+                                 image: f[3], runningFor: f[4], job: job)
             }
             .sorted { $0.cpuPercent > $1.cpuPercent }
         }
@@ -178,8 +223,69 @@ struct Local: Sendable {
     }
 }
 
-/// Memory in use the way Activity Monitor counts it: app (active), wired and compressed pages.
-func usedMemoryGB() -> Double {
+/// Samples the kernel's CPU ticks, VM counters, memory pressure and swap.
+/// CPU use and swap rates are deltas, so it keeps the previous sample; on the
+/// first call it samples twice, half a second apart.
+final class HostSampler: @unchecked Sendable {
+    private let lock = NSLock()
+    private var last: (ticks: [UInt32], swapins: UInt64, swapouts: UInt64, time: Date)?
+
+    func sample() -> (CPUUse?, MemoryUse) {
+        lock.lock()
+        defer { lock.unlock() }
+        if last == nil {
+            last = raw()
+            usleep(500_000)
+        }
+        guard let prev = last, let now = raw() else { return (nil, MemoryUse()) }
+        last = now
+
+        var cpu: CPUUse?
+        // user, system, idle, nice; natural_t counters that wrap, hence &-.
+        let d = (0..<4).map { Double(now.ticks[$0] &- prev.ticks[$0]) }
+        let total = d.reduce(0, +)
+        if total > 0 { cpu = CPUUse(user: (d[0] + d[3]) / total, system: d[1] / total) }
+
+        var m = MemoryUse()
+        let page = Double(sysconf(_SC_PAGESIZE))
+        let gb = page / 1_073_741_824
+        if let vm = vmStatistics() {
+            m.appGB = Double(vm.internal_page_count > vm.purgeable_count
+                             ? vm.internal_page_count - vm.purgeable_count : 0) * gb
+            m.wiredGB = Double(vm.wire_count) * gb
+            m.compressedGB = Double(vm.compressor_page_count) * gb
+            m.compressedDataGB = Double(vm.total_uncompressed_pages_in_compressor) * gb
+            m.cachedGB = Double(vm.external_page_count + vm.purgeable_count) * gb
+        }
+        let seconds = max(now.time.timeIntervalSince(prev.time), 0.1)
+        m.swapOutMBs = Double(now.swapouts &- prev.swapouts) * page / 1_048_576 / seconds
+        m.swapInMBs = Double(now.swapins &- prev.swapins) * page / 1_048_576 / seconds
+        m.pressure = Int(sysctlInt32("kern.memorystatus_vm_pressure_level") ?? 0)
+        var swap = xsw_usage()
+        var size = MemoryLayout<xsw_usage>.size
+        if sysctlbyname("vm.swapusage", &swap, &size, nil, 0) == 0 {
+            m.swapUsedGB = Double(swap.xsu_used) / 1_073_741_824
+        }
+        return (cpu, m)
+    }
+
+    private func raw() -> (ticks: [UInt32], swapins: UInt64, swapouts: UInt64, time: Date)? {
+        var info = host_cpu_load_info()
+        var count = mach_msg_type_number_t(MemoryLayout<host_cpu_load_info_data_t>.size / MemoryLayout<integer_t>.size)
+        let result = withUnsafeMutablePointer(to: &info) {
+            $0.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
+                host_statistics(mach_host_self(), HOST_CPU_LOAD_INFO, $0, &count)
+            }
+        }
+        guard result == KERN_SUCCESS, let vm = vmStatistics() else { return nil }
+        let t = info.cpu_ticks
+        return ([t.0, t.1, t.2, t.3], vm.swapins, vm.swapouts, Date())
+    }
+}
+
+let hostSampler = HostSampler()
+
+func vmStatistics() -> vm_statistics64? {
     var stats = vm_statistics64()
     var count = mach_msg_type_number_t(MemoryLayout<vm_statistics64_data_t>.size / MemoryLayout<integer_t>.size)
     let result = withUnsafeMutablePointer(to: &stats) {
@@ -187,10 +293,13 @@ func usedMemoryGB() -> Double {
             host_statistics64(mach_host_self(), HOST_VM_INFO64, $0, &count)
         }
     }
-    guard result == KERN_SUCCESS else { return 0 }
-    let page = Double(sysconf(_SC_PAGESIZE))
-    let pages = Double(stats.active_count) + Double(stats.wire_count) + Double(stats.compressor_page_count)
-    return pages * page / 1_073_741_824
+    return result == KERN_SUCCESS ? stats : nil
+}
+
+func sysctlInt32(_ name: String) -> Int32? {
+    var value: Int32 = 0
+    var size = MemoryLayout<Int32>.size
+    return sysctlbyname(name, &value, &size, nil, 0) == 0 ? value : nil
 }
 
 // MARK: - GitHub data
@@ -384,6 +493,8 @@ final class CIState: ObservableObject {
     @Published var config = Config.load()
     @Published var local = Local()
     @Published var remote = Remote()
+    /// Since when each runner that runs a job has used under 2% CPU.
+    @Published var quietSince: [String: Date] = [:]
     private var timers: [Timer] = []
     private var busyLocal = false
     private var busyRemote = false
@@ -408,6 +519,7 @@ final class CIState: ObservableObject {
             await MainActor.run {
                 self.config = config
                 self.local = next
+                self.trackQuiet()
                 self.busyLocal = false
             }
         }
@@ -436,6 +548,72 @@ final class CIState: ObservableObject {
         Task.detached {
             _ = run(["/bin/bash", script, paused ? "pause" : "resume", repo])
             await MainActor.run { self.refreshLocal() }
+        }
+    }
+
+    /// A job that has used almost no CPU for a long time may be stuck waiting
+    /// (on a service, a lock, the network). Runners waiting for a job are idle
+    /// by design and do not count.
+    private func trackQuiet() {
+        let now = Date()
+        var next: [String: Date] = [:]
+        for c in local.containers where c.job && c.cpuPercent < 2 {
+            next[c.id] = quietSince[c.id] ?? now
+        }
+        quietSince = next
+    }
+
+    /// Whole minutes a runner's job has been quiet, from 10 minutes on.
+    func quietMinutes(_ c: Container) -> Int? {
+        guard let since = quietSince[c.id] else { return nil }
+        let minutes = Int(Date().timeIntervalSince(since) / 60)
+        return minutes >= 10 ? minutes : nil
+    }
+
+    /// Runners of a pool that run a job right now.
+    func jobs(_ pool: Pool) -> Int {
+        local.containers.filter { $0.pool == pool.id && $0.job }.count
+    }
+
+    var cpuDetail: String {
+        let load = "load average \(number((local.load1 * 10).rounded() / 10))"
+        guard let cpu = local.cpu else { return load }
+        let parts = "user \(Int((cpu.user * 100).rounded()))% · system \(Int((cpu.system * 100).rounded()))%"
+        // The load average also counts threads waiting on disk and memory.
+        if local.load1 > Double(local.cores) && cpu.busy < 0.7 {
+            return "\(parts) · \(load): threads waiting on disk or memory, not CPU"
+        }
+        return "\(parts) · \(load)"
+    }
+
+    var memoryDetail: String {
+        let m = local.memory
+        var parts: [String] = []
+        if m.compressedGB >= 0.5 {
+            parts.append("\(number(m.compressedDataGB.rounded())) GB compressed into \(number(m.compressedGB.rounded()))")
+        }
+        if m.swapUsedGB >= 0.1 { parts.append("swap \(number((m.swapUsedGB * 10).rounded() / 10)) GB") }
+        if m.swapping {
+            parts.append("swapping \(number((m.swapOutMBs + m.swapInMBs).rounded())) MB/s")
+        }
+        parts.append("\(number(m.cachedGB.rounded())) GB cached files")
+        return parts.joined(separator: " · ")
+    }
+
+    /// Colour by the kernel's memory pressure and active swapping, not by the share of RAM in use.
+    var memoryColor: Color {
+        let m = local.memory
+        if m.pressure >= 4 { return .red }
+        if m.pressure == 2 || m.swapping { return .orange }
+        return .green
+    }
+
+    var memoryTitle: String {
+        switch local.memory.pressure {
+        case 4: return "Memory · pressure critical"
+        case 2: return "Memory · pressure high"
+        case 1: return local.memory.swapping ? "Memory · swapping" : "Memory · pressure normal"
+        default: return "Memory in use"
         }
     }
 
@@ -537,6 +715,10 @@ func duration(_ seconds: Int) -> String {
     return "\(seconds / 3600)h \(seconds % 3600 / 60)m"
 }
 
+func hoursMinutes(_ minutes: Int) -> String {
+    minutes < 60 ? "\(minutes)m" : "\(minutes / 60)h \(minutes % 60)m"
+}
+
 func ago(_ minutes: Int) -> String {
     if minutes < 1 { return "just now" }
     if minutes < 60 { return "\(minutes) min ago" }
@@ -577,15 +759,18 @@ struct SectionTitle: View {
     }
 }
 
-/// A labelled bar: "CPU load   5.2 of 10 cores".
+/// A labelled bar: "CPU   4.1 of 10 cores busy", with an optional note below.
 struct Meter: View {
     let title: String
     let value: Double
     let total: Double
     let unit: String
+    var detail: String? = nil
+    /// Overrides the colour by share (green, orange from 70%, red from 90%).
+    var tint: Color? = nil
 
     var fraction: Double { total > 0 ? min(value / total, 1) : 0 }
-    var color: Color { fraction > 0.9 ? .red : fraction > 0.7 ? .orange : .green }
+    var color: Color { tint ?? (fraction > 0.9 ? .red : fraction > 0.7 ? .orange : .green) }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 3) {
@@ -603,12 +788,17 @@ struct Meter: View {
                 }
             }
             .frame(height: 5)
+            if let detail {
+                Text(detail).font(.system(size: 10)).foregroundColor(.secondary).lineLimit(2)
+            }
         }
     }
 }
 
 struct PoolRow: View {
     let pool: Pool
+    /// Runners of this pool that run a job now.
+    let jobs: Int
     let toggle: (Bool) -> Void
 
     var body: some View {
@@ -634,20 +824,30 @@ struct PoolRow: View {
     var dot: Color {
         if pool.paused { return .gray }
         if !pool.ready { return .orange }
-        return pool.active > 0 ? .blue : .green
+        return jobs > 0 ? .blue : .green
     }
 
     var detail: String {
         let size = "\(number(pool.cpu)) CPU · \(number(pool.memGB)) GB each"
         if pool.paused { return "Paused · \(size)" }
         if !pool.ready { return "No runner image yet · \(size)" }
-        let busy = pool.active == 0 ? "idle" : "\(pool.active) of \(pool.max) busy"
+        // A runner that is up is not busy until GitHub gives it a job (spare runners wait for one).
+        let busy: String
+        if pool.active == 0 {
+            busy = "no runners"
+        } else if jobs == 0 {
+            busy = "\(pool.active) of \(pool.max) up, waiting for jobs"
+        } else {
+            busy = "\(jobs) running a job, \(pool.active) of \(pool.max) up"
+        }
         return "\(busy) · \(size)"
     }
 }
 
 struct ContainerRow: View {
     let container: Container
+    /// Minutes the runner's job has used under 2% CPU, from 10 on.
+    var quietMinutes: Int? = nil
 
     var body: some View {
         HStack(spacing: 8) {
@@ -658,10 +858,14 @@ struct ContainerRow: View {
             VStack(alignment: .leading, spacing: 1) {
                 Text(container.repo.isEmpty ? container.name : "CI runner · \(container.repo)")
                     .font(.system(size: 12)).lineLimit(1).truncationMode(.middle)
-                Text("\(container.image) · up \(container.runningFor.replacingOccurrences(of: " ago", with: ""))")
+                Text(subtitle)
                     .font(.system(size: 10)).foregroundColor(.secondary).lineLimit(1).truncationMode(.middle)
             }
             Spacer(minLength: 0)
+            if let quiet = quietMinutes {
+                Chip(text: "quiet \(hoursMinutes(quiet))", color: .orange, symbolName: "zzz")
+                    .help("This job has used under 2% CPU for \(hoursMinutes(quiet)): it may be stuck waiting on something.")
+            }
             Text("\(number((container.cpuPercent * 10).rounded() / 10))%")
                 .font(.system(size: 11).monospacedDigit())
                 .frame(width: 48, alignment: .trailing)
@@ -670,6 +874,12 @@ struct ContainerRow: View {
                 .foregroundColor(.secondary)
                 .frame(width: 70, alignment: .trailing)
         }
+    }
+
+    var subtitle: String {
+        let up = "up \(container.runningFor.replacingOccurrences(of: " ago", with: ""))"
+        guard !container.repo.isEmpty else { return "\(container.image) · \(up)" }
+        return "\(container.job ? "running a job" : "waiting for a job") · \(up) · \(container.image)"
     }
 }
 
@@ -759,10 +969,11 @@ struct Panel: View {
             // How loaded the Mac is.
             VStack(alignment: .leading, spacing: 8) {
                 SectionTitle(text: "This Mac")
-                Meter(title: "CPU load", value: (state.local.load1 * 10).rounded() / 10,
-                      total: Double(state.local.cores), unit: "cores")
-                Meter(title: "Memory in use", value: (state.local.memUsedGB * 10).rounded() / 10,
-                      total: state.local.memTotalGB.rounded(), unit: "GB")
+                Meter(title: "CPU", value: ((state.local.cpu?.busy ?? 0) * Double(state.local.cores) * 10).rounded() / 10,
+                      total: Double(state.local.cores), unit: "cores busy", detail: state.cpuDetail)
+                Meter(title: state.memoryTitle, value: (state.local.memory.usedGB * 10).rounded() / 10,
+                      total: state.local.memory.totalGB.rounded(), unit: "GB", detail: state.memoryDetail,
+                      tint: state.memoryColor)
                 if state.local.budgetCPU > 0 {
                     Meter(title: "Runner budget, CPU", value: state.local.usedCPU,
                           total: state.local.budgetCPU, unit: "CPU")
@@ -782,7 +993,7 @@ struct Panel: View {
                 VStack(alignment: .leading, spacing: 6) {
                     SectionTitle(text: "Runners")
                     ForEach(state.local.pools) { pool in
-                        PoolRow(pool: pool) { paused in state.setPaused(pool.repo, paused) }
+                        PoolRow(pool: pool, jobs: state.jobs(pool)) { paused in state.setPaused(pool.repo, paused) }
                     }
                 }
             }
@@ -794,7 +1005,7 @@ struct Panel: View {
                 } else if state.local.containers.isEmpty {
                     Text("Nothing running.").font(.system(size: 11)).foregroundColor(.secondary)
                 }
-                ForEach(state.shownContainers) { c in ContainerRow(container: c) }
+                ForEach(state.shownContainers) { c in ContainerRow(container: c, quietMinutes: state.quietMinutes(c)) }
                 if state.local.containers.count > 10 {
                     Text("and \(state.local.containers.count - 10) more")
                         .font(.system(size: 11)).foregroundColor(.secondary)
