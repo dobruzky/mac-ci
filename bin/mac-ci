@@ -16,6 +16,9 @@
 # - starts disposable runners (one container per job, registered with a
 #   one-job JIT config) by repository priority, until the demand is met or
 #   the budget is used up; jobs that do not fit wait in GitHub's queue;
+# - keeps a pool's spare runners only while its repository had a job (queued
+#   or running) in the last spareIdleMinutes (default 90): the first push
+#   after a quiet period starts them, a quiet period removes them;
 # - optionally writes a repository variable with the current time (a
 #   heartbeat), so workflows can send jobs to this Mac only while it is up;
 # - writes status.json, which the menu bar app reads.
@@ -114,6 +117,17 @@ has_image() {
   fi
   [[ -n "$(pool_json "$key" | jq -r '.image.fallback // empty')" ]]
 }
+
+# Spare runners are kept only for a while after the repository's last job.
+# Seconds of that while, for a pool: pools[].spareIdleMinutes, else the
+# top-level spareIdleMinutes, else 90.
+spare_idle_seconds() { # key
+  pool_json "$1" | jq --argjson d "$(cfg '.spareIdleMinutes // 90')" '(.spareIdleMinutes // $d) * 60 | floor'
+}
+
+# Remember that a repository has jobs now; last_activity prints that time (0: never).
+mark_activity() { mkdir -p "$state_dir/activity"; date +%s > "$state_dir/activity/$(slug "$1")"; }
+last_activity() { cat "$state_dir/activity/$(slug "$1")" 2>/dev/null || echo 0; }
 
 recently_failed() { # key
   local stamp="$state_dir/pools/$1.failed"
@@ -226,23 +240,25 @@ used_json() {
   printf '{"cpu":%s,"mem":%s}' "$tc" "$tm"
 }
 
-# When jobs wait for budget, remove idle runners beyond a pool's demand (spare
-# runners): GitHub says whether a runner is busy. They come back once the
-# budget allows.
+# Remove idle runners (GitHub says whether a runner is busy) beyond what a
+# pool should keep: beyond its demand when jobs wait for budget (they come
+# back once the budget allows), beyond demand + spare otherwise (spare runners
+# after a quiet period).
 reclaim_idle() { # planned
-  local planned=$1 key repo file cpu mem id name busy
-  jq -e '[.pools[].blocked] | add > 0' <<< "$planned" >/dev/null || return 0
-  while IFS=$'\t' read -r key repo; do
+  local planned=$1 key repo file cpu mem id name busy why
+  while IFS=$'\t' read -r key repo why; do
     while IFS= read -r file; do
       read -r cpu mem id name < "$file" || true
       [[ -n "${id:-}" && -n "${name:-}" ]] || continue
       busy=$(gh api "repos/$repo/actions/runners/$id" --jq .busy </dev/null 2>/dev/null) || continue
       if [[ "$busy" == false ]]; then
-        log "$key: removing idle runner $name to free budget for waiting jobs"
+        log "$key: removing idle runner $name ($why)"
         dk rm -f "$name" >/dev/null 2>&1 </dev/null || true
       fi
     done < <(live_runner_files "$key.")
-  done < <(jq -r '.pools[] | select(.active > .want) | [.key, .repo] | @tsv' <<< "$planned")
+  done < <(jq -r '([.pools[].blocked] | add > 0) as $waiting
+      | .pools[] | if $waiting and .active > .want then [.key, .repo, "to free budget for waiting jobs"]
+                   elif .active > .withSpare then [.key, .repo, "no jobs for a while"] else empty end | @tsv' <<< "$planned")
 }
 
 tick() {
@@ -250,7 +266,8 @@ tick() {
   rotate "$log_dir/agent.log"
   find "$log_dir" -name 'runner-*.log' -mtime +7 -delete 2>/dev/null || true
   local docker_up=1 repo key r p prio order cpu mem max spare platform demand jobs labels
-  local pools_in="[]" up ready
+  local pools_in="[]" up ready last spare_until now
+  now=$(date +%s)
   dk info >/dev/null 2>&1 || docker_up=0
 
   while IFS= read -r repo; do
@@ -259,12 +276,18 @@ tick() {
     jobs=""
     if [[ "$up" == 1 ]]; then
       jobs=$(jobs_json "$repo" 2>>"$log_dir/agent.log") || { log "$repo: could not read jobs from GitHub."; jobs=""; }
+      if [[ -n "$jobs" ]]; then mark_activity "$repo"; fi
     fi
+    last=$(last_activity "$repo")
     while IFS=$'\t' read -r key r p prio order cpu mem max spare platform; do
       [[ "$r" == "$repo" ]] || continue
       labels=$(pool_json "$key" | jq -c '[.labels[] | ascii_downcase]')
       demand=$(printf '%s\n' "$jobs" | jq -s --argjson pl "$labels" \
         '[.[] | select(.labels | map(ascii_downcase) | all(. as $l | $pl | index($l)))] | length')
+      # Spare runners only until spareIdleMinutes after the repository's last job.
+      spare_until=0
+      if ((spare > 0 && last > 0)); then spare_until=$((last + $(spare_idle_seconds "$key"))); fi
+      ((spare_until > now)) || spare_until=0
       ready=false
       if [[ "$up" == 1 ]] && has_image "$key"; then ready=true; fi
       # No image yet: build one, but after a failed build wait 10 minutes before the next try.
@@ -272,10 +295,11 @@ tick() {
          resolve_image "$key" >/dev/null; then ready=true; fi
       pools_in=$(jq -c --arg key "$key" --arg repo "$r" --arg pool "$p" --argjson prio "$prio" \
         --argjson order "$order" --argjson cpu "$cpu" --argjson mem "$mem" --argjson max "$max" \
-        --argjson spare "$spare" --argjson demand "$demand" --argjson active "$(active_runners "$key")" \
+        --argjson spare "$( ((spare_until > 0)) && echo "$spare" || echo 0)" \
+        --argjson spareConfigured "$spare" --argjson spareUntil "$spare_until" --argjson demand "$demand" --argjson active "$(active_runners "$key")" \
         --argjson paused "$(is_paused "$r" && echo true || echo false)" --argjson ready "$ready" \
         '. + [{key: $key, repo: $repo, pool: $pool, priority: $prio, order: $order, cpu: $cpu, mem: $mem,
-               max: $max, spare: $spare, demand: $demand, active: $active, paused: $paused, ready: $ready}]' \
+               max: $max, spare: $spare, spareConfigured: $spareConfigured, spareUntil: $spareUntil, demand: $demand, active: $active, paused: $paused, ready: $ready}]' \
         <<< "$pools_in")
     done < <(pools_tsv)
     # Advertise the Mac for a repository only when all its pools can start a runner.
@@ -457,6 +481,8 @@ status() {
   if [[ -f "$state_dir/status.json" ]]; then
     jq -r '"Budget: \(.used.cpu / 1000) of \(.budget.cpu / 1000) CPU, \(.used.mem / 1024 | floor) of \(.budget.mem / 1024 | floor) GB",
            (.pools[] | "  \(.key): \(.active)/\(.max) runners, \(.demand) job(s)"
+             + (if (.spareConfigured // 0) > 0 then (if .spareUntil > 0
+                 then ", spare until \(.spareUntil | strflocaltime("%H:%M"))" else ", spare off (no recent jobs)" end) else "" end)
              + (if .blocked > 0 then ", \(.blocked) waiting for budget" else "" end)
              + (if .paused then ", paused" elif .ready | not then ", no image" else "" end))' \
       "$state_dir/status.json"

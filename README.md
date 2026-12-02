@@ -77,7 +77,9 @@ See [examples/config.example.json](examples/config.example.json).
 | `pools[].platform` | `linux/arm64` | container platform (`linux/amd64` runs through Rosetta) |
 | `pools[].cpus`, `memoryGb` | 2, 4 | limits of one runner container, counted against the budget |
 | `pools[].max` | 1 | runners of this pool at once |
-| `pools[].spare` | 0 | idle runners kept ready, if the budget allows |
+| `spareIdleMinutes` | 90 | spare runners are kept only this long after the repository's last job (queued or running); the first job after a quiet period starts them again |
+| `pools[].spare` | 0 | idle runners kept ready, if the budget allows, while the repository had a job in the last `spareIdleMinutes` |
+| `pools[].spareIdleMinutes` | `spareIdleMinutes` | the same, for one pool |
 | `pools[].dockerArgs` | | extra `docker run` arguments |
 | `pools[].image.command`, `args` | | recipe script (path inside `imageSource.files`) that builds the image and prints its tag on the last line |
 | `pools[].image.fallback`, `fallbackDockerArgs` | | image to use when the recipe fails |
