@@ -1,6 +1,7 @@
 {
   "dockerContext": "orbstack",
   "tickSeconds": 15,
+  "spareIdleMinutes": 90,
   "budget": { "cpus": 12, "memoryGb": 24 },
   "repos": [
     {

@@ -128,6 +128,31 @@ first=("$MAC_CI_HOME/runners/acme-site-x64."*)
 [[ "$(cut -d' ' -f1-2 "${first[0]}")" == "4000 6144" && "$(cut -d' ' -f3 "${first[0]}")" == 42 ]] \
   && ok "runner file records limits and runner id" || bad "runner file: $(cat "${first[0]}")"
 
+# Spare runners only after a job: none before the first one, removed after a quiet period.
+pkill -f "mac-ci run-runner" || true; sleep 1
+rm -f "$tmp/jobs-acme-app.json" "$tmp/jobs-acme-site.json" "$MAC_CI_HOME/activity/acme-site"
+"$MAC_CI_HOME/bin/mac-ci" tick > "$tmp/tick6.out" 2>&1
+[[ "$(jq -c '.pools[] | select(.key == "acme-site-arm64") | [.spare, .spareConfigured, .start]' "$s")" == '[0,1,0]' ]] \
+  && ok "no spare runner before the first job" || bad "spare before first job: $(jq -c '.pools' "$s")"
+"$MAC_CI_HOME/bin/mac-ci" status | grep -q "acme-site-arm64: .*spare off" && ok "status says the spare is off" || bad "status spare off"
+echo '[{"labels":["ubuntu-latest"]}]' > "$tmp/jobs-acme-site.json"
+"$MAC_CI_HOME/bin/mac-ci" tick > "$tmp/tick7.out" 2>&1
+[[ "$(jq -c '.pools[] | select(.key == "acme-site-arm64") | [.spare, .start]' "$s")" == '[1,1]' ]] \
+  && ok "any job of the repository starts the spare runner" || bad "spare after a job: $(jq -c '.pools' "$s")"
+sleep 2
+rm -f "$tmp/jobs-acme-site.json"
+echo $(( $(date +%s) - 91 * 60 )) > "$MAC_CI_HOME/activity/acme-site"
+: > "$CALLS"
+"$MAC_CI_HOME/bin/mac-ci" tick > "$tmp/tick8.out" 2>&1
+grep -q 'rm -f mac-ci-acme-site-arm64-' "$CALLS" && grep -q "no jobs for a while" "$tmp/tick8.out" \
+  && [[ "$(jq -c '.pools[] | select(.key == "acme-site-arm64") | .start' "$s")" == 0 ]] \
+  && ok "idle spare runner removed after 90 quiet minutes" || bad "spare after quiet period: $(cat "$tmp/tick8.out")"
+echo $(( $(date +%s) - 20 * 60 )) > "$MAC_CI_HOME/activity/acme-site"
+jq '.spareIdleMinutes = 15' "$MAC_CI_HOME/config.json" > "$tmp/c.json" && mv "$tmp/c.json" "$MAC_CI_HOME/config.json"
+"$MAC_CI_HOME/bin/mac-ci" tick > "$tmp/tick9.out" 2>&1
+[[ "$(jq -c '.pools[] | select(.key == "acme-site-arm64") | .spare' "$s")" == 0 ]] \
+  && ok "spareIdleMinutes is configurable" || bad "spareIdleMinutes: $(jq -c '.pools' "$s")"
+
 # Docker down: no runners, heartbeat 0.
 pkill -f "mac-ci run-runner" || true
 : > "$CALLS"; rm -f "$MAC_CI_HOME/heartbeat/acme-app"
